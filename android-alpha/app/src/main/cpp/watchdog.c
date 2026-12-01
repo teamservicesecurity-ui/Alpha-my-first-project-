@@ -137,12 +137,15 @@ static void try_fork_guardian(const char* pkg_name) {
                 "--include-stopped-packages -n %s/.BootReceiver 2>/dev/null",
                 pkg_name);
             system(cmd);
-            /* Reset parent_pid — wait for new process */
-            sleep(5);
-            /* Can't track new PID easily — just keep trying every 20s */
-            parent_pid = -1;
+            /* Parent is gone and we cannot track the new process PID.
+             * Exit the guardian cleanly — the alarms and job scheduler will
+             * handle resurrection on the Java side. Setting parent_pid = -1
+             * and continuing would cause kill(-1, 0) to signal ALL processes
+             * on rooted devices, which is incorrect. */
+            break;
         }
     }
+    exit(0);
 }
 
 /* ── JNI_OnLoad ───────────────────────────────────────────────────────────── */
@@ -203,6 +206,7 @@ Java_com_alpha_shield_SurvivalManager_nativeStartWatchdog(
                 const char* cpkg = (*env)->GetStringUTFChars(env, jpkg, NULL);
                 if (cpkg) {
                     strncpy(pkg, cpkg, sizeof(pkg) - 1);
+                    pkg[sizeof(pkg) - 1] = '\0';   /* guarantee null terminator */
                     (*env)->ReleaseStringUTFChars(env, jpkg, cpkg);
                 }
                 (*env)->DeleteLocalRef(env, jpkg);
@@ -225,6 +229,7 @@ Java_com_alpha_shield_SurvivalManager_nativeStartWatchdog(
     /* Attempt fork guardian (silently fails on stock Android) */
     char pkg_copy[256];
     strncpy(pkg_copy, pkg, sizeof(pkg_copy) - 1);
+    pkg_copy[sizeof(pkg_copy) - 1] = '\0';   /* guarantee null terminator */
     try_fork_guardian(pkg_copy);
 
     LOGI("native watchdog armed for pkg=%s", pkg);
