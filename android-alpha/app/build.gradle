@@ -79,16 +79,20 @@ android {
     signingConfigs {
         release {
             def ksFile = file(ksPath)
-            if (ksFile.exists()) {
-                storeFile     ksFile
-                storePassword ksPass
-                keyAlias      ksAlias
-                keyPassword   ksKeyPass
-                v1SigningEnabled true
-                v2SigningEnabled true
-                enableV3Signing true
-                enableV4Signing true
+            if (!ksFile.exists()) {
+                throw new GradleException(
+                    "Keystore not found at: ${ksFile.absolutePath}\n" +
+                    "Provide secrets.KEYSTORE_BASE64 or run the 'Generate keystore' workflow step."
+                )
             }
+            storeFile     ksFile
+            storePassword ksPass
+            keyAlias      ksAlias
+            keyPassword   ksKeyPass
+            v1SigningEnabled true
+            v2SigningEnabled true
+            enableV3Signing true
+            enableV4Signing true
         }
     }
 
