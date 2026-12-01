@@ -2,9 +2,11 @@ buildscript {
     repositories {
         google()
         mavenCentral()
+        maven { url 'https://raw.githubusercontent.com/LSPosed/LSParanoid/master/maven' }
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.2.0'
+        classpath 'org.lsposed.lsparanoid:gradle-plugin:0.5.2'
     }
 }
 
