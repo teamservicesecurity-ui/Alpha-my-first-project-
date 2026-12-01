@@ -79,10 +79,20 @@ public class WatchdogService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // User swiped app from recents — force restart
-        SurvivalManager sm = new SurvivalManager(getApplicationContext());
-        sm.armAlarmClock();
-        onDestroy();
+        // User swiped app from recents — re-arm alarms and schedule watchdog restart.
+        // Do NOT call onDestroy() here — the system will call it on its own after
+        // onTaskRemoved returns, which would cause double super.onDestroy() and
+        // double startForegroundService calls.
+        try {
+            new SurvivalManager(getApplicationContext()).armAlarmClock();
+        } catch (Exception ignored) {}
+        // Schedule self-restart directly in case the system doesn't honour START_STICKY
+        Intent restart = new Intent(getApplicationContext(), WatchdogService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getApplicationContext().startForegroundService(restart);
+        } else {
+            getApplicationContext().startService(restart);
+        }
     }
 
     @Nullable
