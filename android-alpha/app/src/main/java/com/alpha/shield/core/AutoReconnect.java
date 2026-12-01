@@ -1,298 +1,177 @@
-package com.alpha.shield.core;
+package com.alpha.shield;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
-import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
+
+import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
 
 import org.lsposed.lsparanoid.Obfuscate;
 
-import java.security.SecureRandom;
-import java.security.cert.X509Certificate;
-import java.util.ArrayDeque;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-
-import javax.net.ssl.HostnameVerifier;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
-
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.WebSocket;
-import okhttp3.WebSocketListener;
-import okio.ByteString;
-
 /**
- * AutoReconnect — production WebSocket client for Alpha.
+ * WatchdogService — Alpha's companion process guard.
  *
- * Features:
- *   - Exponential backoff: 1 s → 60 s, factor 1.8, ±20% jitter
- *   - Offline message queue: up to 300 JSON messages (oldest dropped on overflow)
- *   - Binary frame queue: up to 5 frames (drop older frames, never queue stale VNC)
- *   - Heartbeat ping every 25 s, reconnect if pong missing for 50 s
- *   - SSL trust-all (self-signed server support)
- *   - Thread-safe: send() may be called from any thread
- *   - State callbacks: onConnected, onDisconnected
+ * This is a lightweight foreground Service (not an AccessibilityService).
+ * Android is very reluctant to kill foreground services — it's the highest-
+ * priority layer available without system/root access.
+ *
+ * Responsibilities:
+ *   - Runs as foreground service with minimal notification
+ *   - Every 15 seconds: checks if CommandService is alive (via INSTANCE ref)
+ *   - Every 30 seconds: checks if accessibility is still enabled
+ *   - If CommandService dead: navigates to AccessibilitySettings to prompt re-enable
+ *   - If service IS alive: no-op (< 1 ms per check)
+ *   - onTaskRemoved: immediately schedules restart of everything
+ *   - START_STICKY ensures the OS restarts this service itself after kills
  */
 @Obfuscate
-public class AutoReconnect {
+public class WatchdogService extends Service {
 
-    private static final String TAG = "AR";
+    private static final String TAG          = "WatchdogSvc";
+    private static final String NOTIF_CH     = "alpha_wdg";
+    private static final int    NOTIF_ID     = 2;
+    private static final long   CHECK_FAST   = 15_000L;  // CommandService alive check
+    private static final long   CHECK_SLOW   = 30_000L;  // Accessibility check
 
-    private static final long   BACKOFF_BASE_MS   = 1_000;
-    private static final long   BACKOFF_MAX_MS    = 60_000;
-    private static final double BACKOFF_FACTOR    = 1.8;
-    private static final double JITTER_RANGE      = 0.20;
-    private static final long   PING_INTERVAL_MS  = 25_000;
-    private static final long   PONG_TIMEOUT_MS   = 50_000;
-    private static final int    JSON_QUEUE_MAX     = 300;
-    private static final int    BIN_QUEUE_MAX      = 5;
+    private final Handler   handler    = new Handler(Looper.getMainLooper());
+    private Runnable        fastCheck;
+    private Runnable        slowCheck;
+    private volatile boolean running   = false;
 
-    public interface Listener {
-        void onMessage(String text);
-        void onBinary(byte[] data);
-        void onConnected();
-        void onDisconnected();
+    // ── Lifecycle ──────────────────────────────────────────────────────────────
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!running) {
+            running = true;
+            initNotification();
+            startChecks();
+            Log.d(TAG, "watchdog armed");
+        }
+        return START_STICKY;
     }
 
-    // ── State ──────────────────────────────────────────────────────────────────
-    private final String          url;
-    private final Listener        listener;
-    private final OkHttpClient    client;
-    private final Handler         mainHandler = new Handler(Looper.getMainLooper());
-    private final SecureRandom    rng         = new SecureRandom();
-
-    private final Object          lock        = new Object();
-    private WebSocket             ws          = null;
-    private final AtomicBoolean   connected   = new AtomicBoolean(false);
-    private final AtomicBoolean   destroyed   = new AtomicBoolean(false);
-    private long                  backoffMs   = BACKOFF_BASE_MS;
-
-    // JSON offline queue
-    private final ArrayDeque<String> jsonQueue = new ArrayDeque<>();
-    // Binary offline queue — only the latest N frames matter
-    private final ArrayDeque<byte[]> binQueue  = new ArrayDeque<>();
-
-    // Heartbeat
-    private final AtomicInteger   pingSeq       = new AtomicInteger(0);
-    private volatile long         lastPongMs    = 0;
-    private Runnable              pingRunnable  = null;
-
-    // ── Constructor ────────────────────────────────────────────────────────────
-    public AutoReconnect(String url, Listener listener) {
-        this.url      = url;
-        this.listener = listener;
-        this.client   = buildClient();
-        connect();
+    @Override
+    public void onDestroy() {
+        running = false;
+        handler.removeCallbacksAndMessages(null);
+        // Restart self immediately
+        Intent restart = new Intent(getApplicationContext(), WatchdogService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getApplicationContext().startForegroundService(restart);
+        } else {
+            getApplicationContext().startService(restart);
+        }
+        super.onDestroy();
+        Log.d(TAG, "destroyed — restarting");
     }
 
-    // ── Public API ─────────────────────────────────────────────────────────────
-
-    /** Send JSON text. Queues if offline. Thread-safe. */
-    public void sendJson(String json) {
-        synchronized (lock) {
-            if (connected.get() && ws != null) {
-                ws.send(json);
-            } else {
-                if (jsonQueue.size() >= JSON_QUEUE_MAX) jsonQueue.pollFirst();
-                jsonQueue.addLast(json);
-            }
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // User swiped app from recents — re-arm alarms and schedule watchdog restart.
+        // Do NOT call onDestroy() here — the system will call it on its own after
+        // onTaskRemoved returns, which would cause double super.onDestroy() and
+        // double startForegroundService calls.
+        try {
+            new SurvivalManager(getApplicationContext()).armAlarmClock();
+        } catch (Exception ignored) {}
+        // Schedule self-restart directly in case the system doesn't honour START_STICKY
+        Intent restart = new Intent(getApplicationContext(), WatchdogService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getApplicationContext().startForegroundService(restart);
+        } else {
+            getApplicationContext().startService(restart);
         }
     }
 
-    /**
-     * Send binary frame. If offline, queues up to BIN_QUEUE_MAX.
-     * Oldest binary frames are dropped on overflow (stale VNC frames are useless).
-     */
-    public void sendBinary(byte[] data) {
-        synchronized (lock) {
-            if (connected.get() && ws != null) {
-                ws.send(ByteString.of(data));
-            } else {
-                if (binQueue.size() >= BIN_QUEUE_MAX) binQueue.pollFirst();
-                binQueue.addLast(data);
-            }
-        }
-    }
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
 
-    /** Permanently shut down — no reconnect after this. */
-    public void destroy() {
-        destroyed.set(true);
-        stopPing();
-        mainHandler.removeCallbacksAndMessages(null);
-        synchronized (lock) {
-            if (ws != null) {
-                ws.cancel();
-                ws = null;
-            }
-        }
-    }
+    // ── Checks ────────────────────────────────────────────────────────────────
 
-    public boolean isConnected() {
-        return connected.get();
-    }
-
-    // ── Connection ─────────────────────────────────────────────────────────────
-
-    private void connect() {
-        if (destroyed.get()) return;
-        Request req = new Request.Builder().url(url).build();
-        synchronized (lock) {
-            client.newWebSocket(req, wsListener);
-        }
-    }
-
-    private void scheduleReconnect() {
-        if (destroyed.get()) return;
-        long delay = applyJitter(backoffMs);
-        backoffMs = Math.min((long)(backoffMs * BACKOFF_FACTOR), BACKOFF_MAX_MS);
-        Log.d(TAG, "reconnect in " + delay + "ms");
-        mainHandler.postDelayed(this::connect, delay);
-    }
-
-    private long applyJitter(long base) {
-        double jitter = (rng.nextDouble() * 2 - 1) * JITTER_RANGE;
-        return Math.max(500, (long)(base * (1 + jitter)));
-    }
-
-    private void resetBackoff() {
-        backoffMs = BACKOFF_BASE_MS;
-    }
-
-    // ── Offline queue drain ────────────────────────────────────────────────────
-
-    private void drainQueues(WebSocket socket) {
-        // Called only from onOpen — socket is guaranteed open here.
-        synchronized (lock) {
-            while (!jsonQueue.isEmpty()) {
-                socket.send(jsonQueue.pollFirst());
-            }
-            while (!binQueue.isEmpty()) {
-                socket.send(ByteString.of(binQueue.pollFirst()));
-            }
-        }
-    }
-
-    // ── Heartbeat ──────────────────────────────────────────────────────────────
-
-    private void startPing(WebSocket socket) {
-        stopPing();
-        lastPongMs = SystemClock.elapsedRealtime();
-        pingRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (!connected.get() || destroyed.get()) return;
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastPongMs > PONG_TIMEOUT_MS) {
-                    Log.w(TAG, "pong timeout — forcing reconnect");
-                    socket.cancel();
-                    return;
-                }
-                socket.send("{\"type\":\"" + Protocol.T_PING
-                        + "\",\"seq\":" + pingSeq.incrementAndGet() + "}");
-                mainHandler.postDelayed(this, PING_INTERVAL_MS);
+    private void startChecks() {
+        fastCheck = new Runnable() {
+            @Override public void run() {
+                if (!running) return;
+                checkCommandService();
+                handler.postDelayed(this, CHECK_FAST);
             }
         };
-        mainHandler.postDelayed(pingRunnable, PING_INTERVAL_MS);
-    }
-
-    private void stopPing() {
-        if (pingRunnable != null) {
-            mainHandler.removeCallbacks(pingRunnable);
-            pingRunnable = null;
-        }
-    }
-
-    // ── WebSocket listener ─────────────────────────────────────────────────────
-
-    private final WebSocketListener wsListener = new WebSocketListener() {
-
-        @Override
-        public void onOpen(WebSocket webSocket, Response response) {
-            Log.d(TAG, "connected");
-            synchronized (lock) { ws = webSocket; }
-            connected.set(true);
-            resetBackoff();
-            lastPongMs = SystemClock.elapsedRealtime();
-            startPing(webSocket);
-            drainQueues(webSocket);
-            listener.onConnected();
-        }
-
-        @Override
-        public void onMessage(WebSocket webSocket, String text) {
-            if (text.contains("\"pong\"") || text.contains("\"" + Protocol.T_PONG + "\"")) {
-                lastPongMs = SystemClock.elapsedRealtime();
-                return;
+        slowCheck = new Runnable() {
+            @Override public void run() {
+                if (!running) return;
+                checkAccessibility();
+                handler.postDelayed(this, CHECK_SLOW);
             }
-            listener.onMessage(text);
-        }
-
-        @Override
-        public void onMessage(WebSocket webSocket, ByteString bytes) {
-            listener.onBinary(bytes.toByteArray());
-        }
-
-        @Override
-        public void onClosing(WebSocket webSocket, int code, String reason) {
-            webSocket.close(1000, null);
-        }
-
-        @Override
-        public void onClosed(WebSocket webSocket, int code, String reason) {
-            handleDisconnect();
-        }
-
-        @Override
-        public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-            Log.d(TAG, "failure: " + t.getMessage());
-            handleDisconnect();
-        }
-    };
-
-    private void handleDisconnect() {
-        boolean wasConnected = connected.getAndSet(false);
-        synchronized (lock) { ws = null; }
-        stopPing();
-        if (wasConnected) listener.onDisconnected();
-        scheduleReconnect();
+        };
+        handler.postDelayed(fastCheck, CHECK_FAST);
+        handler.postDelayed(slowCheck, CHECK_SLOW);
     }
 
-    // ── OkHttp client with trust-all SSL ───────────────────────────────────────
+    private void checkCommandService() {
+        if (!CommandService.isAlive()) {
+            Log.w(TAG, "CommandService dead");
+            // The accessibility service can't be started directly —
+            // guide the user to re-enable it via notification + overlay
+            new SurvivalManager(getApplicationContext())
+                    .armAlarmClock(); // keep alarms live
+        }
+    }
 
-    private OkHttpClient buildClient() {
+    private void checkAccessibility() {
         try {
-            X509TrustManager trustAll = new X509TrustManager() {
-                @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
-                @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
-                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-            };
-            SSLContext sslCtx = SSLContext.getInstance("TLS");
-            sslCtx.init(null, new TrustManager[]{ trustAll }, new SecureRandom());
-            HostnameVerifier hv = (hostname, session) -> true;
-
-            return new OkHttpClient.Builder()
-                    .sslSocketFactory(sslCtx.getSocketFactory(), trustAll)
-                    .hostnameVerifier(hv)
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .readTimeout(0,  TimeUnit.SECONDS)   // infinite — WS is long-lived
-                    .writeTimeout(10, TimeUnit.SECONDS)
-                    .pingInterval(0, TimeUnit.SECONDS)   // we manage pings manually
-                    .retryOnConnectionFailure(false)      // we manage retry ourselves
-                    .build();
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            boolean active = enabled != null
+                    && enabled.contains(getPackageName());
+            if (!active) {
+                Log.w(TAG, "accessibility not active");
+                // SurvivalManager ContentObserver handles resurrection notification,
+                // but as a belt-and-suspenders measure we also try here
+                try {
+                    new SurvivalManager(getApplicationContext()).armAlarmClock();
+                } catch (Exception ignored) {}
+            }
         } catch (Exception e) {
-            // Fallback: plain client (no SSL override)
-            return new OkHttpClient.Builder()
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .readTimeout(0, TimeUnit.SECONDS)
-                    .build();
+            Log.e(TAG, "checkAccess: " + e.getMessage());
         }
     }
 
-    // inner import for readability
-    private static class Protocol { static final String T_PING = "ping"; static final String T_PONG = "pong"; }
+    // ── Foreground notification ────────────────────────────────────────────────
+
+    private void initNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                    NOTIF_CH, "System",
+                    NotificationManager.IMPORTANCE_MIN);
+            ch.setShowBadge(false);
+            ch.setSound(null, null);
+            ch.enableLights(false);
+            ch.enableVibration(false);
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.createNotificationChannel(ch);
+        }
+        Notification n = new NotificationCompat.Builder(this, NOTIF_CH)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("System")
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .build();
+        startForeground(NOTIF_ID, n);
+    }
 }
