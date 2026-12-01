@@ -1,7 +1,7 @@
 name: Alpha — Build & Release
 
 # -- Triggers -----------------------------------------------------------------
-on:
+"on":
   push:
     branches: [main, master, release]
     tags:    ['v*.*.*']
@@ -103,7 +103,7 @@ jobs:
 
       # -- 8. Keystore — decode from secret, or auto-generate --------------------
       - name: Decode keystore from secret
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: ${{ secrets.KEYSTORE_BASE64 != null && secrets.KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -111,7 +111,7 @@ jobs:
           echo "Keystore decoded from secret"
 
       - name: Generate keystore (auto)
-        if: ${{ secrets.KEYSTORE_BASE64 == '' }}
+        if: ${{ secrets.KEYSTORE_BASE64 == null || secrets.KEYSTORE_BASE64 == '' }}
         env:
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS || 'AlphaRelease2024' }}
           KEY_ALIAS:     ${{ secrets.KEY_ALIAS     || 'alpha-key' }}
@@ -238,3 +238,4 @@ jobs:
             ## Alpha ${{ github.ref_name }}
 
             Built from commit `${{ github.sha }}`.
+            
