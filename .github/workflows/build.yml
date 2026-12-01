@@ -238,6 +238,3 @@ jobs:
             ## Alpha ${{ github.ref_name }}
 
             Built from commit `${{ github.sha }}`.
-
-            ### Install
-            Download the APK below and install on target device.
