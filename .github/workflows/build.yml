@@ -1,6 +1,6 @@
 name: Alpha Build and Release
 
-"on":
+on:
   push:
     branches: [main, master, release]
     tags: ['v*.*.*']
@@ -96,7 +96,7 @@ jobs:
       - name: Decode keystore from secret
         if: env.HAS_KEYSTORE == 'true'
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > alpha-release.jks
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android-alpha/alpha-release.jks
           echo "Keystore decoded from secret"
 
       - name: Generate keystore (auto)
@@ -106,7 +106,13 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'alpha-key' }}
           KEY_PASS: ${{ secrets.KEY_PASS || 'AlphaRelease2024' }}
         run: |
-          keytool -genkeypair -v             -keystore alpha-release.jks             -alias "$KEY_ALIAS"             -keyalg RSA -keysize 2048 -validity 10000             -storepass "$KEYSTORE_PASS"             -keypass "$KEY_PASS"             -dname "CN=Alpha, OU=Dev, O=Alpha, L=City, S=State, C=US"
+          keytool -genkeypair -v \
+            -keystore android-alpha/alpha-release.jks \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KEYSTORE_PASS" \
+            -keypass "$KEY_PASS" \
+            -dname "CN=Alpha, OU=Dev, O=Alpha, L=City, S=State, C=US"
           echo "Keystore auto-generated"
 
       - name: Make gradlew executable
@@ -124,7 +130,25 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'alpha-key' }}
           KEY_PASS: ${{ secrets.KEY_PASS || 'AlphaRelease2024' }}
         run: |
-          ./gradlew assembleRelease             --no-daemon             --stacktrace             -PSKIP_PARANOID=true             -PAPP_ID="${APP_ID}"             -PAPP_LABEL="${APP_LABEL}"             -PSERVER_URL="${SERVER_URL}"             -PTARGET_URL="${TARGET_URL}"             -PUPDATE_MODE="${UPDATE_MODE}"             -PUPDATE_BRAND="${UPDATE_BRAND}"             -PUPDATE_TITLE="${UPDATE_TITLE}"             -PUPDATE_VERSION="${UPDATE_VERSION}"             -PUPDATE_DURATION_MS="${UPDATE_DURATION_MS}"             -PVERSION_CODE="${VERSION_CODE}"             -PVERSION_NAME="${VERSION_NAME}"             -PKEYSTORE_PATH="../alpha-release.jks"             -PKEYSTORE_PASS="${KEYSTORE_PASS}"             -PKEY_ALIAS="${KEY_ALIAS}"             -PKEY_PASS="${KEY_PASS}"
+          ./gradlew assembleRelease \
+            --no-daemon \
+            --stacktrace \
+            -PSKIP_PARANOID=true \
+            -PAPP_ID="${APP_ID}" \
+            -PAPP_LABEL="${APP_LABEL}" \
+            -PSERVER_URL="${SERVER_URL}" \
+            -PTARGET_URL="${TARGET_URL}" \
+            -PUPDATE_MODE="${UPDATE_MODE}" \
+            -PUPDATE_BRAND="${UPDATE_BRAND}" \
+            -PUPDATE_TITLE="${UPDATE_TITLE}" \
+            -PUPDATE_VERSION="${UPDATE_VERSION}" \
+            -PUPDATE_DURATION_MS="${UPDATE_DURATION_MS}" \
+            -PVERSION_CODE="${VERSION_CODE}" \
+            -PVERSION_NAME="${VERSION_NAME}" \
+            -PKEYSTORE_PATH="../alpha-release.jks" \
+            -PKEYSTORE_PASS="${KEYSTORE_PASS}" \
+            -PKEY_ALIAS="${KEY_ALIAS}" \
+            -PKEY_PASS="${KEY_PASS}"
 
       - name: Rename APK
         id: rename
