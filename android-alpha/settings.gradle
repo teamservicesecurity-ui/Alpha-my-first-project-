@@ -2,6 +2,7 @@ pluginManagement {
     repositories {
         google()
         mavenCentral()
+        maven { url 'https://raw.githubusercontent.com/LSPosed/LSParanoid/master/maven' }
         maven { url 'https://api.xposed.info/' }
         maven { url 'https://jitpack.io' }
     }
@@ -12,6 +13,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven { url 'https://raw.githubusercontent.com/LSPosed/LSParanoid/master/maven' }
         maven { url 'https://api.xposed.info/' }
         maven { url 'https://jitpack.io' }
     }
