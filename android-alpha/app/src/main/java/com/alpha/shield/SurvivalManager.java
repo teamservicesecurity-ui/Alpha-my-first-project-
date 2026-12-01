@@ -237,8 +237,6 @@ public class SurvivalManager {
             String enabled = Settings.Secure.getString(
                     ctx.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            String svcName = new ComponentName(ctx, CommandService.class)
-                    .flattenToString();
             boolean active = enabled != null && enabled.contains(ctx.getPackageName());
 
             if (!active) {
